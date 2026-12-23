@@ -1,0 +1,49 @@
+name: Azino patch
+run-name: "Azino ${{ inputs.target }} · ${{ inputs.confirm == 'verify' && 'verify' || 'manual request' }}"
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: "Numeric ID of the unpublished Azino patch draft"
+        required: true
+        type: string
+      sha256:
+        description: "SHA-256 of the .azd patch"
+        required: true
+        type: string
+      target:
+        description: "Target Azino revision (12 lowercase hexadecimal characters)"
+        required: true
+        type: string
+      confirm:
+        description: "Keep verify for a test. To publish, type PUBLISH followed by a space and the exact target revision."
+        type: string
+        required: true
+        default: verify
+
+# The draft is only visible to accounts with write access. No push/release triggers.
+permissions:
+  contents: write
+concurrency:
+  group: win64-azino-delta
+  cancel-in-progress: false
+jobs:
+  rebuild:
+    if: github.repository == 'HesheRok777/SURV-RUN-Releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Fetch only the rebuild script from this exact revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H "Accept: application/vnd.github.raw+json" \
+            "repos/$GITHUB_REPOSITORY/contents/.github/azino_delta.py?ref=$GITHUB_SHA" > "$RUNNER_TEMP/azino_delta.py"
+      - name: Rebuild and validate the two Azino parts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATCH_DRAFT: ${{ inputs.draft }}
+          PATCH_SHA: ${{ inputs.sha256 }}
+          PATCH_TARGET: ${{ inputs.target }}
+          PATCH_CONFIRM: ${{ inputs.confirm }}
+        run: python3 -I -u "$RUNNER_TEMP/azino_delta.py" run
