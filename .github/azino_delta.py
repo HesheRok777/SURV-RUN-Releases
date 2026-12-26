@@ -26,7 +26,7 @@ REPO = "HesheRok777/SURV-RUN-Releases"
 TAG = "win64-azino"
 ZIP = "SURV-RUN-Windows-x64.zip"
 PART = 1_500_000_000
-NAMES = (ZIP + ".001", ZIP + ".002")
+MAX_PARTS = 4
 INDEX = "LastCordon/Content/Channel07.index"
 MARKER = "LastCordon/Content/Cordon/Azino/AzinoMode.txt"
 MAX_PATCH = 2_000_000_000
@@ -44,11 +44,16 @@ def digest(path):
         return hashlib.file_digest(src, "sha256").hexdigest()
 
 
+def part_names(size):
+    require(PART < size <= MAX_PARTS * PART, "Invalid Azino archive size")
+    return tuple(f"{ZIP}.{i:03d}" for i in range(1, (size + PART - 1) // PART + 1))
+
+
 def header(path):
     with path.open("rb") as src:
         magic, base_hash, new_hash, size = struct.unpack("<4s32s32sQ", src.read(76))
-    require(magic == b"AZD1" and base_hash != new_hash and PART < size <= 2 * PART,
-            "Expected a new two-part Azino package")
+    require(magic == b"AZD1" and base_hash != new_hash, "Expected a new Azino package")
+    part_names(size)
     require(76 < path.stat().st_size < min(size, MAX_PATCH), "Patch is empty or too large")
     return magic + base_hash + new_hash + struct.pack("<Q", size), base_hash.hex(), new_hash.hex(), size
 
@@ -57,16 +62,20 @@ def metadata(info):
     require(info["tag_name"] == TAG and not info["draft"] and not info["prerelease"], "Wrong release")
     lines = info["body"].splitlines()
     a = re.fullmatch(r"<!-- SURV-RUN-MODE-1 azino ([a-f0-9]{12}) ([0-9]{10}) -->", lines[0])
-    b = re.fullmatch(r"<!-- SURV-RUN-PARTS-1 2 ([0-9]+) ([0-9a-f]{64}) -->", lines[1])
+    b = re.fullmatch(r"<!-- SURV-RUN-PARTS-1 ([0-9]+) ([0-9]+) ([0-9a-f]{64}) -->", lines[1])
     require(a and b and lines[2].startswith("<!-- SURV-RUN-RANGES-1 "), "Unexpected release metadata")
-    assets = {x["name"]: x for x in info["assets"] if x["name"].startswith(ZIP)}
-    require(set(assets) == set(NAMES), "Expected two standard parts")
-    parts = [assets[n] for n in NAMES]
-    require(sum(x["size"] for x in parts) == int(b[1]) and all(
-        x["state"] == "uploaded" and 0 < x["size"] <= PART and
-        re.fullmatch(r"sha256:[0-9a-f]{64}", x.get("digest") or "") for x in parts),
+    size = int(b[2])
+    names = part_names(size)
+    candidates = [x for x in info["assets"] if x["name"].startswith(ZIP)]
+    assets = {x["name"]: x for x in candidates}
+    require(int(b[1]) == len(candidates) == len(names) and set(assets) == set(names),
+            "Unexpected Azino part count or names")
+    parts = [assets[n] for n in names]
+    require(all(
+        x["state"] == "uploaded" and x["size"] == min(PART, size - i * PART) and
+        re.fullmatch(r"sha256:[0-9a-f]{64}", x.get("digest") or "") for i, x in enumerate(parts)),
         "Invalid release parts")
-    return a[1], int(a[2]), b[2], parts
+    return a[1], int(a[2]), b[3], parts
 
 
 def _azd_index(folder, archive):
@@ -372,14 +381,14 @@ def inspect_package(path, target, timestamp):
 def split_zip(archive):
     parts = []
     with archive.open("rb") as f:
-        for name in NAMES:
+        for name in part_names(archive.stat().st_size):
             path = archive.parent / name
             with path.open("xb") as out:
                 for piece in _azd_stream(f, f.tell(), min(PART, archive.stat().st_size - f.tell())):
                     out.write(piece)
             parts.append(path)
             print(f"{name}  {path.stat().st_size} bytes  {digest(path)}")
-        require(not f.read(1), "Unexpected third part")
+        require(not f.read(1), "Unexpected trailing ZIP data")
     return parts
 
 
@@ -391,7 +400,7 @@ def title_and_body(info, target, stamp, size, checksum, ranges):
     return {
         "name": (info.get("name") or "Азино").replace(metadata(info)[0], target),
         "body": f"<!-- SURV-RUN-MODE-1 azino {target} {stamp} -->\n"
-                f"<!-- SURV-RUN-PARTS-1 2 {size} {checksum} -->\n{ranges}\n{text}",
+                f"<!-- SURV-RUN-PARTS-1 {len(part_names(size))} {size} {checksum} -->\n{ranges}\n{text}",
         "make_latest": "false",
     }
 
@@ -399,6 +408,8 @@ def title_and_body(info, target, stamp, size, checksum, ranges):
 def promote(info, paths, body, expected):
     """An explicit manual promotion. Never operate on any other release or tag."""
     old_rev, _, _, old = metadata(info)
+    names = tuple(x["name"] for x in old)
+    require(tuple(p.name for p in paths) == names, "Cannot switch part layouts during promotion")
     rid = int(info["id"])
     endpoint = f"/releases/{rid}"
     require(not info.get("immutable"), "Release is immutable")
@@ -415,13 +426,13 @@ def promote(info, paths, body, expected):
 
     unchanged()
     key = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
-    stage_names = [f"staging-azino-{key}-{n[-3:]}" for n in NAMES]
-    backups = [f"backup-azino-{old_rev}-{key}-{n[-3:]}" for n in NAMES]
+    stage_names = [f"staging-azino-{key}-{n[-3:]}" for n in names]
+    backups = [f"backup-azino-{old_rev}-{key}-{n[-3:]}" for n in names]
     # The launcher ignores nonstandard names outside the SURV-RUN-Windows-x64.zip prefix.
     staged = [upload(rid, name, part) for name, part in zip(stage_names, paths)]
     unchanged()
     try:
-        for i, name in enumerate(NAMES):
+        for i, name in enumerate(names):
             rename(old[i], backups[i])
             rename(staged[i], name)
         request(endpoint, method="PATCH", payload=body)
@@ -436,15 +447,15 @@ def promote(info, paths, body, expected):
         require(observed["id"] == rid, "Release identity changed, inspect manually")
         by_id = {a["id"]: a["name"] for a in observed["assets"]}
         for i in reversed(range(len(old))):
-            if by_id.get(staged[i]["id"]) == NAMES[i]:
+            if by_id.get(staged[i]["id"]) == names[i]:
                 rename(staged[i], stage_names[i])
             if by_id.get(old[i]["id"]) == backups[i]:
-                rename(old[i], NAMES[i])
+                rename(old[i], names[i])
         if observed["body"] != info["body"]:
             request(endpoint, method="PATCH", payload={"name": info["name"], "body": info["body"],
                                                        "make_latest": "false"})
         raise
-    # Only retire the two superseded, renamed asset IDs after confirming the replacement.
+    # Only retire the superseded, renamed asset IDs after confirming the replacement.
     for asset, name in zip(old, backups):
         if any(a["id"] == asset["id"] and a["name"] == name for a in after["assets"]):
             request(f"/releases/assets/{int(asset['id'])}", method="DELETE")
@@ -475,6 +486,7 @@ def run():
             download(asset, f)
         raw, source, expected, size = header(patch)
         require(source == checksum, "Stale patch. Prepare against the current live Azino archive.")
+        require(len(part_names(size)) == len(parts), "Expected matching base and target part counts")
         print(f"Azino {current} -> {target}, mode {confirm}, patch {asset['size']} bytes")
         with base.open("xb") as f:
             for part in parts:
@@ -483,6 +495,7 @@ def run():
         with base.open("rb") as old, patch.open("rb") as delta, new.open("xb") as result:
             _azd_verify(old, delta, raw, size, bytes.fromhex(expected), result)
         require(new.stat().st_size == size and digest(new) == expected, "Rebuild failed")
+        base.unlink()  # Release temporary runner space before splitting a multi-GB ZIP.
         stamp, ranges = inspect_package(new, target, timestamp)
         paths = split_zip(new)
         print(f"PASS reconstructed {size} bytes, SHA-256 {expected}")
